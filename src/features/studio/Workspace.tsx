@@ -15,13 +15,15 @@ import { LESSONS } from "@/data/lessons";
 import { ALGORITHMS, ALGO_CATEGORIES } from "@/engine/algorithms";
 import type { RunResult } from "@/engine/types";
 
-export interface LoadRequest { code: string; key: number; language?: string }
+export interface LoadRequest { code: string; key: number; language?: string; original?: string }
 interface Props {
   initialLanguage?: string;
   initialCode?: string;
   variant?: "studio" | "lesson";
   loadRequest?: LoadRequest | null;
   onResult?: (r: { result: RunResult; code: string; language: string }) => void;
+  onCodeChange?: (code: string) => void;
+  onReset?: () => void;
   originalCode?: string;
 }
 
@@ -42,15 +44,19 @@ function ResizeHandle({ dir, onDelta }: { dir: "x" | "y"; onDelta: (d: number) =
 
 type Tab = "console" | "errors" | "history" | "compare";
 
-export function Workspace({ initialLanguage = "python", initialCode, variant = "studio", loadRequest, onResult, originalCode }: Props) {
+export function Workspace({ initialLanguage = "python", initialCode, variant = "studio", loadRequest, onResult, onCodeChange, onReset, originalCode }: Props) {
   const isStudio = variant === "studio";
   const level = useProgress((s) => s.level);
   const setLevel = useProgress((s) => s.setLevel);
   const explore = useProgress((s) => s.explore);
-  const [language, setLanguage] = useState(initialLanguage);
+  const initLanguage = isStudio ? (loadRequest?.language ?? initialLanguage) : initialLanguage;
+  const initCode = loadRequest?.code ?? initialCode ?? STARTERS[initLanguage]?.[0]?.code ?? "";
+  const initOriginal = loadRequest?.original ?? loadRequest?.code ?? originalCode ?? initialCode ?? STARTERS[initLanguage]?.[0]?.code ?? "";
+  const [language, setLanguage] = useState(initLanguage);
   const adapter = getLanguage(language);
-  const [code, setCode] = useState(initialCode ?? STARTERS[initialLanguage]?.[0]?.code ?? "");
-  const [original, setOriginal] = useState(originalCode ?? initialCode ?? STARTERS[initialLanguage]?.[0]?.code ?? "");
+  const [code, setCode] = useState(initCode);
+  const [original, setOriginal] = useState(initOriginal);
+  const [prevLoadKey, setPrevLoadKey] = useState<number | null>(loadRequest?.key ?? null);
   const [result, setResult] = useState<RunResult | null>(null);
   const [ranCode, setRanCode] = useState<string | null>(null);
   const [prevOut, setPrevOut] = useState<string | null>(null);
@@ -65,6 +71,17 @@ export function Workspace({ initialLanguage = "python", initialCode, variant = "
   const stale = ranCode !== null && ranCode !== code;
   const err = result?.error;
   const atEnd = pb.atEnd || snaps.length === 0;
+
+  if (loadRequest && loadRequest.key !== prevLoadKey) {
+    setPrevLoadKey(loadRequest.key);
+    setLanguage(isStudio ? (loadRequest.language ?? language) : initialLanguage);
+    setCode(loadRequest.code);
+    setOriginal(loadRequest.original ?? loadRequest.code);
+    setResult(null);
+    setRanCode(null);
+    setPrevOut(null);
+    pb.restart();
+  }
 
   const run = useCallback(() => {
     if (adapter.status !== "ready") { setResult(adapter.run(code)); setRanCode(code); setTab("errors"); return; }
@@ -83,13 +100,16 @@ export function Workspace({ initialLanguage = "python", initialCode, variant = "
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [result]);
 
-  useEffect(() => {
-    if (loadRequest) { setCode(loadRequest.code); if (loadRequest.language) setLanguage(loadRequest.language); setResult(null); setRanCode(null); }
-  }, [loadRequest?.key]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const load = (c: string, lang = language) => { setLanguage(lang); setCode(c); setOriginal(c); setResult(null); setRanCode(null); setPrevOut(null); pb.restart(); };
-  const reset = () => { setCode(original); setResult(null); setRanCode(null); pb.restart(); };
-  const switchLang = (id: string) => { const l = getLanguage(id); if (l.status !== "ready") return; useProgress.getState().setLanguage(id); load(STARTERS[id]?.[0]?.code ?? "", id); };
+  const load = (c: string, lang = language) => {
+    const nextLang = isStudio ? lang : initialLanguage;
+    setLanguage(nextLang); setCode(c); setOriginal(c); setResult(null); setRanCode(null); setPrevOut(null); pb.restart(); onCodeChange?.(c); onReset?.();
+  };
+  const reset = () => { setCode(original); setResult(null); setRanCode(null); pb.restart(); onCodeChange?.(original); onReset?.(); };
+  const switchLang = (id: string) => {
+    if (!isStudio) return;
+    const l = getLanguage(id); if (l.status !== "ready") return; useProgress.getState().setLanguage(id); load(STARTERS[id]?.[0]?.code ?? "", id);
+  };
+  const handleCodeChange = (next: string) => { setCode(next); onCodeChange?.(next); };
 
   const activeLine = snap && !stale ? snap.line : undefined;
   const errorLine = err && (snaps.length === 0 || atEnd) && !stale ? err.line : undefined;
@@ -158,11 +178,6 @@ export function Workspace({ initialLanguage = "python", initialCode, variant = "
             <div className="flex flex-wrap items-center gap-2 border-b border-line bg-bg2 px-3 py-2">
               {isStudio && <button onClick={() => setSidebarOpen((o) => !o)} className="hidden rounded p-1 text-muted hover:text-fg lg:block" aria-label="Toggle sidebar"><Code2 className="size-4" /></button>}
               <span className="flex items-center gap-1.5 rounded-md border border-line bg-panel px-2 py-1 font-mono text-xs"><LangDot id={language} />{adapter.file}</span>
-              {!isStudio && (
-                <select value={language} onChange={(e) => switchLang(e.target.value)} className="h-7 rounded-md border border-line bg-panel px-1.5 text-xs" aria-label="Language">
-                  {LANGUAGES.filter((l) => l.status === "ready").map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-                </select>
-              )}
               {stale && <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] text-warn">edited - run again to update</span>}
               <div className="ml-auto flex items-center gap-1.5">
                 <button onClick={reset} className="flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-xs text-muted hover:border-accent/50 hover:text-fg" title="Restore the original example"><RotateCcw className="size-3.5" />Reset</button>
@@ -170,7 +185,7 @@ export function Workspace({ initialLanguage = "python", initialCode, variant = "
               </div>
             </div>
             <div className="border-b border-line bg-bg px-3 py-1.5"><ExecutionControls pb={pb} /></div>
-            <div className="min-h-0 flex-1"><CodeEditor value={code} onChange={setCode} language={language} activeLine={activeLine} errorLine={errorLine} onRun={run} minHeight={isStudio ? 0 : 240} /></div>
+            <div className="min-h-0 flex-1"><CodeEditor value={code} onChange={handleCodeChange} language={language} activeLine={activeLine} errorLine={errorLine} onRun={run} minHeight={isStudio ? 0 : 240} /></div>
           </div>
           <ResizeHandle dir="x" onDelta={(d) => setRightW((w) => Math.max(320, Math.min(720, w - d)))} />
           {/* RIGHT: visualization */}

@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft, ArrowRight, CheckCircle2, Clock, Lightbulb, XCircle } from "lucide-react";
 import { LESSONS, type Lesson } from "@/data/lessons";
 import { Workspace, type LoadRequest } from "@/features/studio/Workspace";
@@ -9,6 +9,58 @@ import { useProgress } from "@/store/progress";
 import type { RunResult } from "@/engine/types";
 
 const norm = (s: string) => s.split("\n").map((l) => l.trimEnd()).join("\n").trim();
+
+export interface ExerciseRunRecord {
+  result: RunResult;
+  code: string;
+  language: string;
+}
+
+export interface ExerciseCheckInput {
+  mode: "example" | "exercise";
+  currentCode: string;
+  lastRun: ExerciseRunRecord | null;
+  lessonLanguage: string;
+  expectedOutput: string;
+}
+
+export function evaluateExerciseCheck({
+  mode,
+  currentCode,
+  lastRun,
+  lessonLanguage,
+  expectedOutput,
+}: ExerciseCheckInput): { ok: boolean; msg: string } {
+  if (mode !== "exercise") {
+    return { ok: false, msg: "Load the exercise starter first, write your solution in the editor, then press Run." };
+  }
+  if (!lastRun) {
+    return { ok: false, msg: "Press Run in the editor first - your answer is checked against the output of your last run." };
+  }
+  if (lastRun.code !== currentCode) {
+    return { ok: false, msg: "Your code changed since the last run. Press Run to execute your latest code, then click Check my answer." };
+  }
+  if (lastRun.language !== lessonLanguage) {
+    const expectedLang = lessonLanguage === "python" ? "Python" : "JavaScript";
+    return {
+      ok: false,
+      msg: `This run used ${lastRun.language}, but this lesson requires ${expectedLang}. Run the exercise using the lesson's required language.`,
+    };
+  }
+  if (lastRun.result.truncated) {
+    return { ok: false, msg: `Your program hit the execution limit before finishing (${lastRun.result.truncated}). Fix any infinite loop and run again.` };
+  }
+  if (lastRun.result.error) {
+    return { ok: false, msg: `Your code stopped with ${lastRun.result.error.type}: ${lastRun.result.error.message}. Fix it and run again.` };
+  }
+  if (norm(lastRun.result.stdout) === norm(expectedOutput)) {
+    return { ok: true, msg: "Correct! Your output matches the expected output." };
+  }
+  return {
+    ok: false,
+    msg: `Not quite. Expected output:\n${expectedOutput}\n\nYour output:\n${lastRun.result.stdout || "(nothing printed)"}`,
+  };
+}
 
 function H({ children }: { children: React.ReactNode }) {
   return <h2 className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">{children}</h2>;
@@ -22,7 +74,9 @@ export function LessonView({ lesson }: { lesson: Lesson }) {
   const { completeLesson, completeExercise, completeQuiz } = useProgress.getState();
   const [load, setLoad] = useState<LoadRequest | null>(null);
   const [mode, setMode] = useState<"example" | "exercise">("example");
-  const lastRun = useRef<{ result: RunResult; code: string } | null>(null);
+  const loadSeqRef = useRef(0);
+  const currentCodeRef = useRef(lesson.code);
+  const lastRun = useRef<ExerciseRunRecord | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [hint, setHint] = useState(false);
   const [solution, setSolution] = useState(false);
@@ -35,15 +89,44 @@ export function LessonView({ lesson }: { lesson: Lesson }) {
   const idx = same.findIndex((l) => l.id === lesson.id);
   const prev = same[idx - 1], next = same[idx + 1];
 
-  const loadExample = () => { setMode("example"); setFeedback(null); setLoad({ code: lesson.code, key: Date.now() }); };
-  const loadExercise = () => { setMode("exercise"); setFeedback(null); lastRun.current = null; setLoad({ code: lesson.exercise.starter, key: Date.now() }); };
+  const loadExample = () => {
+    loadSeqRef.current += 1;
+    currentCodeRef.current = lesson.code;
+    lastRun.current = null;
+    setMode("example");
+    setFeedback(null);
+    setLoad({ code: lesson.code, original: lesson.code, language: lesson.language, key: loadSeqRef.current });
+  };
+  const loadExercise = () => {
+    loadSeqRef.current += 1;
+    currentCodeRef.current = lesson.exercise.starter;
+    lastRun.current = null;
+    setMode("exercise");
+    setFeedback(null);
+    setLoad({ code: lesson.exercise.starter, original: lesson.exercise.starter, language: lesson.language, key: loadSeqRef.current });
+  };
+  const handleCodeChange = useCallback((nextCode: string) => {
+    currentCodeRef.current = nextCode;
+    setFeedback(null);
+  }, []);
+  const handleWorkspaceReset = useCallback(() => {
+    lastRun.current = null;
+    setFeedback(null);
+  }, []);
+  const handleResult = useCallback((r: ExerciseRunRecord) => {
+    currentCodeRef.current = r.code;
+    lastRun.current = r;
+  }, []);
   const check = () => {
-    const r = lastRun.current;
-    if (mode !== "exercise") { setFeedback({ ok: false, msg: "Load the exercise starter first, write your solution in the editor, then press Run." }); return; }
-    if (!r) { setFeedback({ ok: false, msg: "Press Run in the editor first - your answer is checked against the output of your last run." }); return; }
-    if (r.result.error) { setFeedback({ ok: false, msg: `Your code stopped with ${r.result.error.type}: ${r.result.error.message}. Fix it and run again.` }); return; }
-    if (norm(r.result.stdout) === norm(lesson.exercise.expected)) { completeExercise(lesson.id); setFeedback({ ok: true, msg: "Correct! Your output matches the expected output." }); }
-    else setFeedback({ ok: false, msg: `Not quite. Expected output:\n${lesson.exercise.expected}\n\nYour output:\n${r.result.stdout || "(nothing printed)"}` });
+    const res = evaluateExerciseCheck({
+      mode,
+      currentCode: currentCodeRef.current,
+      lastRun: lastRun.current,
+      lessonLanguage: lesson.language,
+      expectedOutput: lesson.exercise.expected,
+    });
+    if (res.ok) completeExercise(lesson.id);
+    setFeedback(res);
   };
   const submitQuiz = () => { if (answer === null) return; setSubmitted(true); if (answer === lesson.quiz.answer) completeQuiz(lesson.id); };
 
@@ -105,7 +188,7 @@ export function LessonView({ lesson }: { lesson: Lesson }) {
       </article>
       <div className="min-w-0 xl:sticky xl:top-16 xl:self-start">
         <div className="overflow-hidden rounded-lg border border-line">
-          <Workspace key={lesson.id} variant="lesson" initialLanguage={lesson.language} initialCode={lesson.code} originalCode={lesson.code} loadRequest={load} onResult={(r) => { lastRun.current = { result: r.result, code: r.code }; }} />
+          <Workspace key={lesson.id} variant="lesson" initialLanguage={lesson.language} initialCode={lesson.code} originalCode={lesson.code} loadRequest={load} onResult={handleResult} onCodeChange={handleCodeChange} onReset={handleWorkspaceReset} />
         </div>
       </div>
     </div>
