@@ -14,16 +14,33 @@ export class PyRange {
   constructor(public start: number, public stop: number, public step: number) {}
   get length() { return Math.max(0, Math.ceil((this.stop - this.start) / this.step)); }
 }
+export interface ScopeInfo {
+  locals: Set<string>;
+  globals: Set<string>;
+  nonlocals: Set<string>;
+}
+
 export class Frame {
   vars = new Map<string, any>();
+  locals = new Set<string>();
   globals = new Set<string>();
   nonlocals = new Set<string>();
+  isClass = false;
   line = 0;
   constructor(public name: string, public parent: Frame | null, public isGlobal = false) {}
 }
 export class PyFunc {
   id = nid();
-  constructor(public name: string, public params: { name: string; star: string }[], public body: any, public closure: Frame | null, public isLambda: boolean, public defaults: Map<string, any>, public cls: PyClass | null = null) {}
+  constructor(
+    public name: string,
+    public params: { name: string; star: string }[],
+    public body: any,
+    public closure: Frame | null,
+    public isLambda: boolean,
+    public defaults: Map<string, any>,
+    public cls: PyClass | null = null,
+    public scope?: ScopeInfo,
+  ) {}
 }
 export class PyBuiltin { constructor(public name: string, public fn: (args: any[], kw: Record<string, any>) => any) {} }
 export class PyClass {
@@ -336,6 +353,28 @@ export function iterate(x: any): any[] {
   throw exc("TypeError", `'${typeName(x)}' object is not iterable`);
 }
 
+/** Sequence repetition element cap, aligned with the 200,000-item range() sandbox limit. */
+export const MAX_SEQ_LEN = 200000;
+
+/**
+ * Validates and normalizes a Python sequence repetition multiplier without
+ * lossy BigInt-to-Number conversion before bounds checking.
+ */
+export function seqRepeatCount(len: number, n: number | bigint | boolean): number {
+  if (typeof n === "boolean") return n ? 1 : 0;
+  if (typeof n === "bigint") {
+    if (n <= BigInt(0) || len === 0) return 0;
+    const maxK = BigInt(Math.floor(MAX_SEQ_LEN / len));
+    if (n > maxK) throw exc("OverflowError", `repeated sequence too large for this sandbox (max ${MAX_SEQ_LEN} items)`);
+    return Number(n);
+  }
+  if (n <= 0 || len === 0) return 0;
+  if (!Number.isSafeInteger(n) || n > Math.floor(MAX_SEQ_LEN / len)) {
+    throw exc("OverflowError", `repeated sequence too large for this sandbox (max ${MAX_SEQ_LEN} items)`);
+  }
+  return n;
+}
+
 export function binop(op: string, a: any, b: any): any {
   if (isNumeric(a) && isNumeric(b)) {
     const af = a instanceof PyFloat, bf = b instanceof PyFloat;
@@ -352,15 +391,18 @@ export function binop(op: string, a: any, b: any): any {
     if (a instanceof PyTuple && b instanceof PyTuple) return new PyTuple([...a.items, ...b.items]);
   }
   if (op === "*") {
-    const rep = (s: any, n: any) => {
-      const k = Math.max(0, Number(n));
+    const rep = (s: any, n: number | bigint | boolean) => {
+      const len = typeof s === "string" ? s.length : s.items.length;
+      const k = seqRepeatCount(len, n);
       if (typeof s === "string") return s.repeat(k);
-      if (s instanceof PyList) { const out: any[] = []; for (let i = 0; i < k; i++) out.push(...s.items); return new PyList(out); }
-      return new PyTuple(Array.from({ length: k }, () => s.items).flat());
+      const out: any[] = [];
+      for (let i = 0; i < k; i++) for (const x of s.items) out.push(x);
+      return s instanceof PyList ? new PyList(out) : new PyTuple(out);
     };
     const seq = (x: any) => typeof x === "string" || x instanceof PyList || x instanceof PyTuple;
-    if (seq(a) && isInt(b)) return rep(a, b);
-    if (seq(b) && isInt(a)) return rep(b, a);
+    const isMult = (x: any): x is number | bigint | boolean => isInt(x) || typeof x === "boolean";
+    if (seq(a) && isMult(b)) return rep(a, b);
+    if (seq(b) && isMult(a)) return rep(b, a);
   }
   if (op === "%" && typeof a === "string") {
     const args = b instanceof PyTuple ? b.items : [b]; let i = 0;
