@@ -6,7 +6,8 @@ import { LimitError, Recorder, FRIENDLY_HINTS, type CapturedState } from "../../
 import { parsePython, PySyntaxError, type N } from "./parser";
 import {
   EXC, Frame, PyBound, PyBuiltin, PyClass, PyDict, PyFloat, PyFunc, PyList, PyModule, PyObj, PyRange, PySet, PySuper, PyThrow, PyTuple,
-  binop, classAttr, compare, contains, eq, exc, excMessage, formatSpec, hkey, hooks, isInt, isNumeric, isSubclass, iterate, num, repr, resetIds, str, truthy, typeName,
+  binop, classAttr, compare, contains, eq, exc, excMessage, formatSpec, hkey, hooks, isInt, isNumeric, isSubclass, iterate, num, repr, resetIds, seqRepeatCount, str, truthy, typeName,
+  type ScopeInfo,
 } from "./values";
 import { MUTATORS, dictSet, getMethod, getModule, makeBuiltins, makeSet } from "./lib";
 
@@ -23,6 +24,442 @@ const VERBS: Record<string, [string, string]> = {
 };
 const AUGVERB: Record<string, string> = { "+": "increased by", "-": "decreased by", "*": "multiplied by", "/": "divided by", "//": "floor-divided by", "%": "reduced modulo", "**": "raised to the power" };
 
+const EXPR_TYPES = new Set([
+  "Num", "Str", "Const", "Name", "FStr", "IfExp", "BoolOp", "UnaryOp", "Compare", "BinOp",
+  "Call", "Starred", "Subscript", "Slice", "Attribute", "List", "Tuple", "Set", "Dict", "Lambda", "Comp",
+]);
+
+type ScopeKind = "module" | "function" | "class" | "comp";
+
+interface StaticScope {
+  kind: ScopeKind;
+  parent: StaticScope | null;
+  locals: Set<string>;
+  globals: Map<string, number>;
+  nonlocals: Map<string, number>;
+  assigned: Set<string>;
+}
+
+type TargetMode = "assign" | "augassign" | "delete" | "loop";
+
+function invalidTargetMessage(t: N, mode: TargetMode): string {
+  if (mode === "augassign") {
+    return `'${t.type.toLowerCase()}' is an illegal expression for augmented assignment`;
+  }
+  const verb = mode === "delete" ? "delete" : "assign to";
+  if (t.type === "Num" || t.type === "Str" || t.type === "FStr" || t.type === "Const") {
+    return `cannot ${verb} literal`;
+  }
+  if (t.type === "Call") return `cannot ${verb} function call`;
+  if (t.type === "Comp") return `cannot ${verb} comprehension`;
+  if (t.type === "Lambda") return `cannot ${verb} lambda`;
+  return `cannot ${verb} expression`;
+}
+
+function validateTarget(t: N, mode: TargetMode): void {
+  switch (t.type) {
+    case "Name":
+    case "Attribute":
+    case "Subscript":
+      return;
+    case "Tuple":
+    case "List":
+      if (mode === "augassign") {
+        throw new PySyntaxError(invalidTargetMessage(t, mode), t.line);
+      }
+      for (const elt of t.elts) validateTarget(elt, mode);
+      return;
+    default:
+      if (!EXPR_TYPES.has(t.type)) {
+        throw new Error(`Scope analyzer encountered unsupported target node: ${t.type} (line ${t.line})`);
+      }
+      throw new PySyntaxError(invalidTargetMessage(t, mode), t.line);
+  }
+}
+
+function importBindName(name: string, alias: string | null): string {
+  return alias ?? name.split(".")[0];
+}
+
+function validateNonlocal(name: string, line: number, enclosing: StaticScope | null): void {
+  for (let p = enclosing; p; p = p.parent) {
+    if (p.kind === "module") break;
+    if (p.kind === "class" || p.kind === "comp") continue;
+    if (p.globals.has(name)) break;
+    if (p.locals.has(name) || p.nonlocals.has(name)) return;
+  }
+  throw new PySyntaxError(`no binding for nonlocal '${name}' found`, line);
+}
+
+function analyzeComp(comp: N, enclosing: StaticScope, scopeMap: Map<N, ScopeInfo>): void {
+  const compScope: StaticScope = {
+    kind: "comp", parent: enclosing,
+    locals: new Set(), globals: new Map(), nonlocals: new Map(), assigned: new Set(),
+  };
+  const addTarget = (t: N) => {
+    if (t.type === "Name") compScope.locals.add(t.id);
+    else if (t.type === "Tuple" || t.type === "List") t.elts.forEach(addTarget);
+    else if (t.type === "Attribute" || t.type === "Subscript") return;
+    else {
+      throw new Error(`Scope analyzer encountered unsupported comprehension target node: ${t.type} (line ${t.line})`);
+    }
+  };
+  for (const g of comp.gens) {
+    validateTarget(g.target, "loop");
+    addTarget(g.target);
+  }
+  scopeMap.set(comp, { locals: compScope.locals, globals: new Set(), nonlocals: new Set() });
+
+  // gens[0].iter was analyzed in `enclosing`; analyze remaining comprehension expressions in `compScope`.
+  const innerExprs: N[] = [];
+  comp.gens.forEach((g: { target: N; iter: N; ifs: N[] }, idx: number) => {
+    if (idx > 0) innerExprs.push(g.iter);
+    if (g.target.type === "Subscript" || g.target.type === "Attribute") innerExprs.push(g.target);
+    else if (g.target.type === "Tuple" || g.target.type === "List") {
+      const pushNestedTargetExprs = (t: N) => {
+        if (t.type === "Subscript" || t.type === "Attribute") innerExprs.push(t);
+        else if (t.type === "Tuple" || t.type === "List") t.elts.forEach(pushNestedTargetExprs);
+      };
+      pushNestedTargetExprs(g.target);
+    }
+    innerExprs.push(...g.ifs);
+  });
+  innerExprs.push(comp.elt);
+  if (comp.val) innerExprs.push(comp.val);
+  for (const e of innerExprs) analyzeScopeBody(e, compScope, [], scopeMap, true);
+}
+
+function analyzeScopeBody(
+  nodes: N[] | N,
+  scope: StaticScope,
+  params: { name: string; def: N | null; star: string }[],
+  scopeMap: Map<N, ScopeInfo>,
+  isExprBody: boolean,
+): void {
+  const collectTarget = (t: N) => {
+    if (t.type === "Name") scope.assigned.add(t.id);
+    else if (t.type === "Tuple" || t.type === "List") t.elts.forEach(collectTarget);
+    else if (t.type === "Attribute" || t.type === "Subscript") return;
+    else throw new Error(`Scope analyzer encountered unsupported target node: ${t.type} (line ${t.line})`);
+  };
+
+  const collectStmts = (stmts: N[]) => {
+    for (const s of stmts) {
+      switch (s.type) {
+        case "Assign":
+          for (const t of s.targets) {
+            validateTarget(t, "assign");
+            collectTarget(t);
+          }
+          break;
+        case "AugAssign":
+          validateTarget(s.target, "augassign");
+          if (s.target.type === "Name") scope.assigned.add(s.target.id);
+          break;
+        case "Delete":
+          for (const t of s.targets) {
+            validateTarget(t, "delete");
+            collectTarget(t);
+          }
+          break;
+        case "For":
+          validateTarget(s.target, "loop");
+          collectTarget(s.target);
+          collectStmts(s.body);
+          collectStmts(s.orelse);
+          break;
+        case "While":
+          collectStmts(s.body);
+          collectStmts(s.orelse);
+          break;
+        case "If":
+          collectStmts(s.body);
+          collectStmts(s.orelse);
+          break;
+        case "Try":
+          collectStmts(s.body);
+          for (const h of s.handlers) {
+            if (h.name) scope.assigned.add(h.name);
+            collectStmts(h.body);
+          }
+          collectStmts(s.orelse);
+          collectStmts(s.finalbody);
+          break;
+        case "Import":
+          for (const x of s.names) scope.assigned.add(importBindName(x.name, x.alias));
+          break;
+        case "ImportFrom":
+          for (const x of s.names) if (x.name !== "*") scope.assigned.add(x.alias ?? x.name);
+          break;
+        case "FunctionDef":
+        case "ClassDef":
+          scope.assigned.add(s.name);
+          break;
+        case "Global":
+          for (const nm of s.names) if (!scope.globals.has(nm)) scope.globals.set(nm, s.line);
+          break;
+        case "Nonlocal":
+          if (scope.kind === "module") {
+            throw new PySyntaxError("nonlocal declaration not allowed at module level", s.line);
+          }
+          for (const nm of s.names) if (!scope.nonlocals.has(nm)) scope.nonlocals.set(nm, s.line);
+          break;
+        case "Pass":
+        case "Break":
+        case "Continue":
+        case "Return":
+        case "Raise":
+        case "Assert":
+        case "ExprStmt":
+          break;
+        default:
+          throw new Error(`Scope analyzer encountered unsupported statement node: ${s.type} (line ${s.line})`);
+      }
+    }
+  };
+
+  for (const p of params) scope.assigned.add(p.name);
+  if (!isExprBody && Array.isArray(nodes)) collectStmts(nodes);
+
+  if (scope.kind === "function" || scope.kind === "class") {
+    for (const p of params) {
+      if (scope.globals.has(p.name)) throw new PySyntaxError(`name '${p.name}' is parameter and global`, scope.globals.get(p.name)!);
+      if (scope.nonlocals.has(p.name)) throw new PySyntaxError(`name '${p.name}' is parameter and nonlocal`, scope.nonlocals.get(p.name)!);
+    }
+    for (const [nm, line] of scope.nonlocals) {
+      if (scope.globals.has(nm)) throw new PySyntaxError(`name '${nm}' is nonlocal and global`, line);
+      validateNonlocal(nm, line, scope.parent);
+    }
+  }
+
+  if (scope.kind === "function" || scope.kind === "comp") {
+    for (const nm of scope.assigned) {
+      if (!scope.globals.has(nm) && !scope.nonlocals.has(nm)) scope.locals.add(nm);
+    }
+  }
+
+  const seenRead = new Set<string>();
+  const seenAssign = new Set<string>();
+  const checkOrder = scope.kind === "function" || scope.kind === "class";
+
+  const walkExpr = (e: N | null | undefined): void => {
+    if (!e) return;
+    switch (e.type) {
+      case "Num":
+      case "Str":
+      case "Const":
+        return;
+      case "Name":
+        seenRead.add(e.id);
+        return;
+      case "FStr":
+        for (const p of e.parts) if (typeof p !== "string") walkExpr(p.expr);
+        return;
+      case "IfExp":
+        walkExpr(e.test);
+        walkExpr(e.body);
+        walkExpr(e.orelse);
+        return;
+      case "BoolOp":
+        for (const v of e.values) walkExpr(v);
+        return;
+      case "UnaryOp":
+        walkExpr(e.operand);
+        return;
+      case "Compare":
+        walkExpr(e.left);
+        for (const c of e.comps) walkExpr(c);
+        return;
+      case "BinOp":
+        walkExpr(e.left);
+        walkExpr(e.right);
+        return;
+      case "Call":
+        walkExpr(e.func);
+        for (const a of e.args) walkExpr(a);
+        for (const kw of e.kwargs) walkExpr(kw.value);
+        return;
+      case "Starred":
+        walkExpr(e.value);
+        return;
+      case "Subscript":
+        walkExpr(e.value);
+        walkExpr(e.index);
+        return;
+      case "Slice":
+        walkExpr(e.lower);
+        walkExpr(e.upper);
+        walkExpr(e.step);
+        return;
+      case "Attribute":
+        walkExpr(e.value);
+        return;
+      case "List":
+      case "Tuple":
+      case "Set":
+        for (const elt of e.elts) walkExpr(elt);
+        return;
+      case "Dict":
+        for (const k of e.keys) walkExpr(k);
+        for (const v of e.values) walkExpr(v);
+        return;
+      case "Lambda": {
+        for (const p of e.params) if (p.def) walkExpr(p.def);
+        const child: StaticScope = {
+          kind: "function", parent: scope,
+          locals: new Set(), globals: new Map(), nonlocals: new Map(), assigned: new Set(),
+        };
+        analyzeScopeBody(e.body, child, e.params, scopeMap, true);
+        scopeMap.set(e, { locals: child.locals, globals: new Set(), nonlocals: new Set() });
+        return;
+      }
+      case "Comp": {
+        if (e.gens.length > 0) walkExpr(e.gens[0].iter);
+        analyzeComp(e, scope, scopeMap);
+        return;
+      }
+      default:
+        throw new Error(`Scope analyzer encountered unsupported expression node: ${e.type} (line ${e.line})`);
+    }
+  };
+
+  const walkTarget = (t: N): void => {
+    if (t.type === "Name") { seenAssign.add(t.id); return; }
+    if (t.type === "Tuple" || t.type === "List") { t.elts.forEach(walkTarget); return; }
+    if (t.type === "Subscript") { walkExpr(t.value); walkExpr(t.index); return; }
+    if (t.type === "Attribute") { walkExpr(t.value); return; }
+    throw new Error(`Scope analyzer encountered unsupported target node: ${t.type} (line ${t.line})`);
+  };
+
+  const walkStmts = (stmts: N[]): void => {
+    for (const s of stmts) {
+      switch (s.type) {
+        case "Assign":
+          walkExpr(s.value);
+          s.targets.forEach(walkTarget);
+          break;
+        case "AugAssign":
+          if (s.target.type === "Name") seenRead.add(s.target.id);
+          else if (s.target.type === "Subscript" || s.target.type === "Attribute") walkTarget(s.target);
+          else throw new Error(`Scope analyzer encountered unsupported AugAssign target node: ${s.target.type} (line ${s.line})`);
+          walkExpr(s.value);
+          if (s.target.type === "Name") seenAssign.add(s.target.id);
+          break;
+        case "ExprStmt":
+          walkExpr(s.value);
+          break;
+        case "Return":
+          walkExpr(s.value);
+          break;
+        case "Raise":
+          walkExpr(s.exc);
+          break;
+        case "Assert":
+          walkExpr(s.test);
+          walkExpr(s.msg);
+          break;
+        case "Delete":
+          for (const t of s.targets) walkTarget(t);
+          break;
+        case "Import":
+          for (const x of s.names) seenAssign.add(importBindName(x.name, x.alias));
+          break;
+        case "ImportFrom":
+          for (const x of s.names) if (x.name !== "*") seenAssign.add(x.alias ?? x.name);
+          break;
+        case "If":
+          walkExpr(s.test);
+          walkStmts(s.body);
+          walkStmts(s.orelse);
+          break;
+        case "While":
+          walkExpr(s.test);
+          walkStmts(s.body);
+          walkStmts(s.orelse);
+          break;
+        case "For":
+          walkExpr(s.iter);
+          walkTarget(s.target);
+          walkStmts(s.body);
+          walkStmts(s.orelse);
+          break;
+        case "Try":
+          walkStmts(s.body);
+          for (const h of s.handlers) {
+            walkExpr(h.etype);
+            if (h.name) seenAssign.add(h.name);
+            walkStmts(h.body);
+          }
+          walkStmts(s.orelse);
+          walkStmts(s.finalbody);
+          break;
+        case "Global":
+        case "Nonlocal":
+          if (checkOrder) {
+            const kind = s.type === "Global" ? "global" : "nonlocal";
+            for (const nm of s.names) {
+              if (seenAssign.has(nm)) throw new PySyntaxError(`name '${nm}' is assigned to before ${kind} declaration`, s.line);
+              if (seenRead.has(nm)) throw new PySyntaxError(`name '${nm}' is used prior to ${kind} declaration`, s.line);
+            }
+          }
+          break;
+        case "FunctionDef": {
+          for (const p of s.params) if (p.def) walkExpr(p.def);
+          seenAssign.add(s.name);
+          const child: StaticScope = {
+            kind: "function", parent: scope,
+            locals: new Set(), globals: new Map(), nonlocals: new Map(), assigned: new Set(),
+          };
+          analyzeScopeBody(s.body, child, s.params, scopeMap, false);
+          scopeMap.set(s, {
+            locals: child.locals,
+            globals: new Set(child.globals.keys()),
+            nonlocals: new Set(child.nonlocals.keys()),
+          });
+          break;
+        }
+        case "ClassDef": {
+          for (const b of s.bases) walkExpr(b);
+          seenAssign.add(s.name);
+          const child: StaticScope = {
+            kind: "class", parent: scope,
+            locals: new Set(), globals: new Map(), nonlocals: new Map(), assigned: new Set(),
+          };
+          analyzeScopeBody(s.body, child, [], scopeMap, false);
+          scopeMap.set(s, {
+            locals: new Set(),
+            globals: new Set(child.globals.keys()),
+            nonlocals: new Set(child.nonlocals.keys()),
+          });
+          break;
+        }
+        case "Pass":
+        case "Break":
+        case "Continue":
+          break;
+        default:
+          throw new Error(`Scope analyzer encountered unsupported statement node: ${s.type} (line ${s.line})`);
+      }
+    }
+  };
+
+  if (isExprBody) walkExpr(nodes as N);
+  else walkStmts(nodes as N[]);
+}
+
+export function analyzePythonScopes(ast: N): Map<N, ScopeInfo> {
+  if (ast.type !== "Module") {
+    throw new Error(`Scope analyzer expected Module root node, got: ${ast.type} (line ${ast.line})`);
+  }
+  const scopeMap = new Map<N, ScopeInfo>();
+  const modScope: StaticScope = {
+    kind: "module", parent: null,
+    locals: new Set(), globals: new Map(), nonlocals: new Map(), assigned: new Set(),
+  };
+  analyzeScopeBody(ast.body, modScope, [], scopeMap, false);
+  return scopeMap;
+}
+
 class Interp {
   rec: Recorder;
   globalFrame = new Frame("<module>", null, true);
@@ -33,8 +470,10 @@ class Interp {
   lastWrite = "";
   printFn: PyBuiltin;
   handling: PyObj[] = [];
+  scopes: Map<N, ScopeInfo>;
 
-  constructor(opts: RunOptions) {
+  constructor(opts: RunOptions, scopes: Map<N, ScopeInfo> = new Map()) {
+    this.scopes = scopes;
     resetIds();
     this.rec = new Recorder(() => this.capture(), opts.maxSteps ?? 3000, opts.maxMs ?? 3500);
     this.builtins = makeBuiltins((s) => { this.lastWrite = s; this.rec.write(s); });
@@ -90,15 +529,56 @@ class Interp {
 
   // ---------- scopes ----------
   lookup(name: string, f: Frame): any {
-    for (let fr: Frame | null = f; fr; fr = fr.parent) if (fr.vars.has(name)) return fr.vars.get(name);
+    if (f.globals.has(name)) {
+      if (this.globalFrame.vars.has(name)) return this.globalFrame.vars.get(name);
+      if (this.builtins.has(name)) return this.builtins.get(name);
+      throw exc("NameError", `name '${name}' is not defined`);
+    }
+    if (f.nonlocals.has(name)) {
+      for (let p = f.parent; p && !p.isGlobal; p = p.parent) {
+        if (p.isClass) continue;
+        if (p.globals.has(name)) break;
+        if (p.nonlocals.has(name)) continue;
+        if (p.locals.has(name)) {
+          if (p.vars.has(name)) return p.vars.get(name);
+          throw exc("NameError", `cannot access free variable '${name}' where it is not associated with a value in enclosing scope`);
+        }
+      }
+      throw exc("NameError", `cannot access free variable '${name}' where it is not associated with a value in enclosing scope`);
+    }
+    if (!f.isGlobal && f.locals.has(name)) {
+      if (f.vars.has(name)) return f.vars.get(name);
+      throw exc("UnboundLocalError", `cannot access local variable '${name}' where it is not associated with a value`);
+    }
+    if (f.vars.has(name)) return f.vars.get(name);
+    for (let fr = f.parent; fr && !fr.isGlobal; fr = fr.parent) {
+      if (fr.isClass) continue;
+      if (fr.globals.has(name)) break;
+      if (fr.nonlocals.has(name)) continue;
+      if (fr.locals.has(name)) {
+        if (fr.vars.has(name)) return fr.vars.get(name);
+        throw exc("NameError", `cannot access free variable '${name}' where it is not associated with a value in enclosing scope`);
+      }
+      if (fr.vars.has(name)) return fr.vars.get(name);
+    }
     if (this.globalFrame.vars.has(name)) return this.globalFrame.vars.get(name);
     if (this.builtins.has(name)) return this.builtins.get(name);
     throw exc("NameError", `name '${name}' is not defined`);
   }
+  resolveTargetFrame(name: string, f: Frame): Frame {
+    if (f.globals.has(name)) return this.globalFrame;
+    if (f.nonlocals.has(name)) {
+      for (let p = f.parent; p && !p.isGlobal; p = p.parent) {
+        if (p.isClass) continue;
+        if (p.globals.has(name)) break;
+        if (p.locals.has(name)) return p;
+      }
+      throw exc("NameError", `no binding for nonlocal '${name}' found`);
+    }
+    return f;
+  }
   setVar(name: string, val: any, f: Frame) {
-    let target = f;
-    if (f.globals.has(name)) target = this.globalFrame;
-    else if (f.nonlocals.has(name)) { for (let p = f.parent; p; p = p.parent) if (p.vars.has(name)) { target = p; break; } }
+    const target = this.resolveTargetFrame(name, f);
     const isNew = !target.vars.has(name); const old = target.vars.get(name);
     target.vars.set(name, val);
     return { isNew, old };
@@ -131,7 +611,7 @@ class Interp {
       case "FunctionDef": {
         const defaults = new Map<string, any>();
         for (const p of n.params) if (p.def) defaults.set(p.name, this.ev(p.def, f));
-        const fn = new PyFunc(n.name, n.params, n.body, f, false, defaults);
+        const fn = new PyFunc(n.name, n.params, n.body, f, false, defaults, null, this.scopes.get(n));
         const r = this.setVar(n.name, fn, f);
         const sig = n.params.map((p: any) => p.star + p.name).join(", ");
         this.emit(n.line, "function_definition", ex(
@@ -154,8 +634,6 @@ class Interp {
         return { k: "r", v };
       }
       case "Pass": case "Global": case "Nonlocal":
-        if (n.type === "Global") for (const nm of n.names) f.globals.add(nm);
-        if (n.type === "Nonlocal") for (const nm of n.names) f.nonlocals.add(nm);
         return;
       case "Break":
         this.emit(n.line, "loop_end", ex("break stops the loop right now, even if there are items left. Python jumps to the first line after the loop.", undefined, "BREAK_LOOP: the innermost loop block is popped and control continues after it."), { kind: "loop", loop: { kind: "for", iteration: 0, done: true } });
@@ -176,16 +654,7 @@ class Interp {
         return;
       }
       case "Delete": {
-        for (const t of n.targets) {
-          if (t.type === "Name") { if (!f.vars.delete(t.id)) throw exc("NameError", `name '${t.id}' is not defined`); }
-          else if (t.type === "Subscript") {
-            const o = this.ev(t.value, f), k = this.ev(t.index, f);
-            if (o instanceof PyList) { let i = Number(k); if (i < 0) i += o.items.length; if (i < 0 || i >= o.items.length) throw exc("IndexError", "list assignment index out of range"); o.items.splice(i, 1); }
-            else if (o instanceof PyDict) { if (!o.map.delete(hkey(k))) throw exc("KeyError", repr(k)); }
-            else throw exc("TypeError", `'${typeName(o)}' object doesn't support item deletion`);
-            this.emit(n.line, "array_update", ex(`The item at ${rv(k)} is deleted from ${t.value.text}.`), { kind: "collection", focusRef: (o as any).id });
-          } else throw new PySyntaxError("cannot delete this expression", n.line);
-        }
+        for (const t of n.targets) this.deleteTarget(t, f, n.line);
         return;
       }
       case "Try": return this.execTry(n, f);
@@ -198,7 +667,7 @@ class Interp {
       const mod = getModule(modName);
       if (!mod) throw exc("ModuleNotFoundError", `No module named '${modName}' (CodeFlow's sandbox only provides: math, random)`);
       if (names) { for (const x of names) { if (x.name === "*") { for (const [k, v] of mod.attrs) this.setVar(k, v, f); continue; } if (!mod.attrs.has(x.name)) throw exc("ImportError", `cannot import name '${x.name}' from '${modName}'`); this.setVar(x.alias ?? x.name, mod.attrs.get(x.name), f); } }
-      else this.setVar(as ?? modName, mod, f);
+      else this.setVar(importBindName(modName, as), mod, f);
     };
     if (n.type === "Import") for (const x of n.names) bind(x.name, x.alias);
     else bind(n.module, null, n.names);
@@ -252,8 +721,7 @@ class Interp {
         }
         case "Attribute": {
           const obj = this.ev(t.value, f);
-          if (!(obj instanceof PyObj) && !(obj instanceof PyClass)) throw exc("AttributeError", `'${typeName(obj)}' object has no attribute '${t.attr}' (cannot set attributes on built-in types)`);
-          const isNew = !obj.attrs.has(t.attr); obj.attrs.set(t.attr, v);
+          const isNew = this.setAttr(obj, t.attr, v);
           attr = { obj, name: t.attr, text: t.text ?? t.attr }; infos.push({ name: t.attr, isNew, old: undefined }); return;
         }
       }
@@ -334,15 +802,35 @@ class Interp {
     return undefined;
   }
 
+  applyAug(op: string, old: any, rhs: any): any {
+    if (old instanceof PyList && op === "+") {
+      const added = iterate(rhs);
+      for (const x of added) old.items.push(x);
+      return old;
+    }
+    if (old instanceof PyList && op === "*" && (isInt(rhs) || typeof rhs === "boolean")) {
+      const k = seqRepeatCount(old.items.length, rhs);
+      if (k === 0) {
+        old.items.length = 0;
+        return old;
+      }
+      if (k === 1) return old;
+      const base = old.items.slice();
+      for (let i = 1; i < k; i++) {
+        for (const x of base) old.items.push(x);
+      }
+      return old;
+    }
+    return binop(op, old, rhs);
+  }
+
   execAug(n: N, f: Frame): Completion {
     const t = n.target;
-    const rhs = this.ev(n.value, f);
     const verb = AUGVERB[n.op] ?? `combined (${n.op}=) with`;
     if (t.type === "Name") {
       const old = this.lookup(t.id, f);
-      let res: any;
-      if (old instanceof PyList && n.op === "+") { old.items.push(...iterate(rhs)); res = old; }
-      else res = binop(n.op, old, rhs);
+      const rhs = this.ev(n.value, f);
+      const res = this.applyAug(n.op, old, rhs);
       this.setVar(t.id, res, f);
       const o = rv(old), r = rv(rhs), nv = rv(res);
       const ops = [{ label: t.id, value: o }, { label: n.value.text ?? r, value: r }].filter((x, idx, arr) => arr.findIndex((y) => y.label === x.label) === idx);
@@ -355,7 +843,9 @@ class Interp {
     }
     if (t.type === "Subscript") {
       const obj = this.ev(t.value, f), key = this.ev(t.index, f);
-      const old = this.getItem(obj, key); const res = binop(n.op, old, rhs);
+      const old = this.getItem(obj, key);
+      const rhs = this.ev(n.value, f);
+      const res = this.applyAug(n.op, old, rhs);
       this.setItem(obj, key, res);
       this.emit(n.line, "array_update", ex(
         `${t.text} changes from ${rv(old)} to ${rv(res)} (it is ${verb} ${rv(rhs)}).`,
@@ -365,8 +855,11 @@ class Interp {
       return;
     }
     if (t.type === "Attribute") {
-      const obj = this.ev(t.value, f); const old = this.getAttr(obj, t.attr); const res = binop(n.op, old, rhs);
-      (obj as PyObj).attrs.set(t.attr, res);
+      const obj = this.ev(t.value, f);
+      const old = this.getAttr(obj, t.attr);
+      const rhs = this.ev(n.value, f);
+      const res = this.applyAug(n.op, old, rhs);
+      this.setAttr(obj, t.attr, res);
       this.emit(n.line, "variable_update", ex(`The attribute ${t.attr} changes from ${rv(old)} to ${rv(res)}.`), { kind: "collection", focusRef: (obj as any).id, focusIndex: t.attr }, { variable: t.text, value: rv(res) });
       return;
     }
@@ -446,6 +939,46 @@ class Interp {
     this.emit(n.line, "loop_end", ex(`All ${total} value${total === 1 ? "" : "s"} have been used, so the loop is finished. The program continues with the next line after the loop.${n.target.type === "Name" && total ? ` (${names} keeps its last value, ${rv(items[total - 1])}.)` : ""}`, undefined, "FOR_ITER raised StopIteration internally; the loop block is exited."), { kind: "loop", loop: { kind: "for", variable: names, iteration: total, total, items: shown, done: true } });
     return this.execBlock(n.orelse, f);
   }
+  deleteTarget(t: N, f: Frame, line: number) {
+    if (t.type === "Name") {
+      const target = this.resolveTargetFrame(t.id, f);
+      if (!target.vars.delete(t.id)) {
+        if (target === f && !f.isGlobal && f.locals.has(t.id)) {
+          throw exc("UnboundLocalError", `cannot access local variable '${t.id}' where it is not associated with a value`);
+        }
+        if (target !== f && target.locals.has(t.id)) {
+          throw exc("NameError", `cannot access free variable '${t.id}' where it is not associated with a value in enclosing scope`);
+        }
+        throw exc("NameError", `name '${t.id}' is not defined`);
+      }
+      this.emit(line, "statement", ex(`The variable ${t.id} is deleted from scope.`), { kind: "none" });
+      return;
+    }
+    if (t.type === "Tuple" || t.type === "List") {
+      for (const elt of t.elts) this.deleteTarget(elt, f, line);
+      return;
+    }
+    if (t.type === "Subscript") {
+      const o = this.ev(t.value, f), k = this.ev(t.index, f);
+      if (o instanceof PyList) o.items.splice(this.normIndex(o.items.length, k, "list assignment"), 1);
+      else if (o instanceof PyDict) { if (!o.map.delete(hkey(k))) throw exc("KeyError", repr(k)); }
+      else throw exc("TypeError", `'${typeName(o)}' object doesn't support item deletion`);
+      this.emit(line, "array_update", ex(`The item at ${rv(k)} is deleted from ${t.value.text}.`), { kind: "collection", focusRef: (o as any).id });
+      return;
+    }
+    if (t.type === "Attribute") {
+      const o = this.ev(t.value, f);
+      if (o instanceof PyObj || o instanceof PyClass) {
+        if (!o.attrs.delete(t.attr)) {
+          throw exc("AttributeError", o instanceof PyClass ? `type object '${o.name}' has no attribute '${t.attr}'` : `'${o.cls.name}' object has no attribute '${t.attr}'`);
+        }
+        this.emit(line, "statement", ex(`The attribute ${t.attr} is deleted from ${t.value.text ?? "object"}.`), { kind: "collection", focusRef: o.id });
+        return;
+      }
+      throw exc("AttributeError", `'${typeName(o)}' object has no attribute '${t.attr}'`);
+    }
+    throw new PySyntaxError("cannot delete this expression", line);
+  }
   assignLoopTarget(t: N, v: any, f: Frame) {
     if (t.type === "Name") this.setVar(t.id, v, f);
     else if (t.type === "Tuple" || t.type === "List") {
@@ -453,6 +986,7 @@ class Interp {
       if (items.length !== t.elts.length) throw exc("ValueError", `cannot unpack ${items.length} values into ${t.elts.length} variables`);
       t.elts.forEach((e: N, i: number) => this.assignLoopTarget(e, items[i], f));
     } else if (t.type === "Subscript") this.setItem(this.ev(t.value, f), this.ev(t.index, f), v);
+    else if (t.type === "Attribute") this.setAttr(this.ev(t.value, f), t.attr, v);
     else throw new PySyntaxError("invalid loop target", t.line);
   }
 
@@ -460,6 +994,12 @@ class Interp {
     const bases = n.bases.map((b: N) => this.ev(b, f));
     for (const b of bases) if (!(b instanceof PyClass)) throw exc("TypeError", "base class must be a class");
     const cf = new Frame(n.name, f);
+    cf.isClass = true;
+    const cs = this.scopes.get(n);
+    if (cs) {
+      cf.globals = new Set(cs.globals);
+      cf.nonlocals = new Set(cs.nonlocals);
+    }
     this.execBlock(n.body, cf);
     const k = new PyClass(n.name, bases.length ? bases : []);
     for (const [name, v] of cf.vars) { if (v instanceof PyFunc) { v.cls = k; if (v.closure === cf) v.closure = f; } k.attrs.set(name, v); }
@@ -524,6 +1064,11 @@ class Interp {
 
   callFunction(fn: PyFunc, args: any[], kw: Record<string, any>): any {
     const frame = new Frame(fn.name, fn.closure);
+    if (fn.scope) {
+      frame.locals = new Set(fn.scope.locals);
+      frame.globals = new Set(fn.scope.globals);
+      frame.nonlocals = new Set(fn.scope.nonlocals);
+    }
     const k = { ...kw }; let ai = 0; const missing: string[] = [];
     for (const p of fn.params) {
       if (p.star === "*") { frame.vars.set(p.name, new PyTuple(args.slice(ai))); ai = args.length; }
@@ -589,8 +1134,22 @@ class Interp {
     throw exc("AttributeError", `'${typeName(o)}' object has no attribute '${name}'`);
   }
 
+  setAttr(o: any, name: string, v: any): boolean {
+    if (!(o instanceof PyObj) && !(o instanceof PyClass)) {
+      throw exc("AttributeError", `'${typeName(o)}' object has no attribute '${name}' (cannot set attributes on built-in types)`);
+    }
+    const isNew = !o.attrs.has(name);
+    o.attrs.set(name, v);
+    return isNew;
+  }
+
   normIndex(len: number, k: any, what: string): number {
     if (typeof k === "boolean") k = +k;
+    if (typeof k === "bigint") {
+      const idx = k < BigInt(0) ? k + BigInt(len) : k;
+      if (idx < BigInt(0) || idx >= BigInt(len)) throw exc("IndexError", `${what} index out of range`);
+      return Number(idx);
+    }
     if (typeof k !== "number") throw exc("TypeError", `${what} indices must be integers or slices, not ${typeName(k)}`);
     const i = k < 0 ? k + len : k;
     if (i < 0 || i >= len) throw exc("IndexError", `${what} index out of range`);
@@ -672,7 +1231,7 @@ class Interp {
       case "Lambda": {
         const defaults = new Map<string, any>();
         for (const p of n.params) if (p.def) defaults.set(p.name, this.ev(p.def, f));
-        return new PyFunc("<lambda>", n.params, n.body, f, true, defaults);
+        return new PyFunc("<lambda>", n.params, n.body, f, true, defaults, null, this.scopes.get(n));
       }
       case "Comp": return this.evComp(n, f);
       case "Starred": throw new PySyntaxError("can't use starred expression here", n.line);
@@ -701,6 +1260,8 @@ class Interp {
   }
   evComp(n: N, f: Frame): any {
     const scope = new Frame("<comprehension>", f);
+    const cs = this.scopes.get(n);
+    if (cs) scope.locals = new Set(cs.locals);
     const out: any[] = []; const dict = n.kind === "dict" ? new PyDict() : null;
     const run = (gi: number) => {
       if (gi === n.gens.length) {
@@ -708,7 +1269,7 @@ class Interp {
         return;
       }
       const g = n.gens[gi];
-      for (const item of iterate(this.ev(g.iter, scope))) {
+      for (const item of iterate(this.ev(g.iter, gi === 0 ? f : scope))) {
         this.rec.tick();
         this.assignLoopTarget(g.target, item, scope);
         if (g.ifs.every((c: N) => truthy(this.ev(c, scope)))) run(gi + 1);
@@ -773,14 +1334,18 @@ const opName = (op: string) => ({ "+": "add", "-": "sub", "*": "mul", "/": "true
 export function runPython(code: string, opts: RunOptions = {}): RunResult {
   const t0 = performance.now();
   let ast: N;
-  try { ast = parsePython(code); }
+  let scopes: Map<N, ScopeInfo>;
+  try {
+    ast = parsePython(code);
+    scopes = analyzePythonScopes(ast);
+  }
   catch (e) {
     if (e instanceof PySyntaxError) {
       return { ok: false, snapshots: [], stdout: "", durationMs: performance.now() - t0, error: { type: e.kind, message: e.message, line: e.line, hint: FRIENDLY_HINTS[e.kind] ?? FRIENDLY_HINTS.SyntaxError } };
     }
     throw e;
   }
-  const it = new Interp(opts);
+  const it = new Interp(opts, scopes);
   let error: RunError | undefined; let truncated: string | undefined;
   try {
     it.execBlock(ast.body, it.globalFrame);
