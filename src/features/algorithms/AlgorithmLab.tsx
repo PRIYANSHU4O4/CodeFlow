@@ -118,7 +118,7 @@ export function AlgorithmLab({ id }: { id: string }) {
 
         <Panel>
           <PanelHeader title="Visualization" right={<span className="font-mono text-xs text-muted">{step?.op}</span>} />
-          <div className="p-4"><motion.div key={pb.index} initial={{ opacity: 0.6 }} animate={{ opacity: 1 }} transition={{ duration: 0.12 }}><AlgoCanvas viz={step.viz} /></motion.div></div>
+          <div className="p-4"><motion.div initial={{ opacity: 0.6 }} animate={{ opacity: 1 }} transition={{ duration: 0.12 }}><AlgoCanvas viz={step.viz} /></motion.div></div>
           <div className="border-t border-line bg-bg2 px-3 py-2"><ExecutionControls pb={pb} /></div>
           <div className="border-t border-line bg-bg2"><ExecutionTimeline pb={pb} kinds={kinds} labels={labels} /></div>
         </Panel>
