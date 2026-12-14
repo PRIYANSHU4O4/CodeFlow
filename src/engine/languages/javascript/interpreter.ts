@@ -16,7 +16,7 @@ class JsThrow {
   constructor(public value: unknown) {}
 }
 
-interface Binding { v: any; kind: "var" | "let" | "const" | "func" | "param" | "class" }
+interface Binding { v: any; kind: "var" | "let" | "const" | "func" | "param" | "class"; uninit?: boolean }
 class Scope {
   vars = new Map<string, Binding>();
   constructor(public parent: Scope | null, public frame: JFrame) {}
@@ -123,7 +123,7 @@ class JsInterp {
     };
     const frames: FrameView[] = this.stack.map((f) => {
       const seen = new Map<string, ValView>();
-      for (const sc of f.scopes) for (const [name, b] of sc.vars) seen.set(name, ser(b.v));
+      for (const sc of f.scopes) for (const [name, b] of sc.vars) seen.set(name, b.uninit ? { kind: "other", text: "<uninitialized>" } : ser(b.v));
       return { name: f.name, line: f.line, isGlobal: f.isGlobal, vars: [...seen].map(([name, val]) => ({ name, val })) };
     });
     return { frames, heap, depth: this.stack.length - 1 };
@@ -141,7 +141,7 @@ class JsInterp {
   }
   lookup(name: string, scope: Scope): any {
     const b = this.lookupB(name, scope);
-    if (b) return b.v;
+    if (b) { if (b.uninit) throw new ReferenceError(`Cannot access '${name}' before initialization`); return b.v; }
     if (name in this.globals) return this.globals[name];
     throw new ReferenceError(`${name} is not defined`);
   }
@@ -151,11 +151,12 @@ class JsInterp {
       const ex = fs.vars.get(name);
       if (ex) { ex.v = v; return; }
       fs.vars.set(name, { v, kind });
-    } else scope.vars.set(name, { v, kind });
+    } else scope.vars.set(name, { v, kind, uninit: false });
   }
   assignName(name: string, v: any, scope: Scope) {
     const b = this.lookupB(name, scope);
     if (!b) { if (name in this.globals) throw new TypeError(`Cannot assign to built-in '${name}'`); throw new ReferenceError(`${name} is not defined`); }
+    if (b.uninit) throw new ReferenceError(`Cannot access '${name}' before initialization`);
     if (b.kind === "const") throw new TypeError("Assignment to constant variable.");
     b.v = v;
   }
@@ -193,9 +194,22 @@ class JsInterp {
     };
     vars(body);
     this.hoistFns(body, scope);
+    this.hoistLexical(body, scope);
   }
   hoistFns(body: Node[], scope: Scope) {
     for (const s of body) if (s.type === "FunctionDeclaration") scope.vars.set(s.id.name, { v: this.makeFn({ node: s, scope, name: s.id.name, arrow: false, isClass: false, fields: [] }), kind: "func" });
+  }
+  predeclare(names: string[], kind: Binding["kind"], scope: Scope) {
+    for (const nm of names) if (!scope.vars.has(nm)) scope.vars.set(nm, { v: undefined, kind, uninit: true });
+  }
+  hoistLexical(body: Node[], scope: Scope) {
+    for (const s of body) {
+      if (s.type === "VariableDeclaration" && s.kind !== "var") {
+        for (const d of s.declarations) this.predeclare(this.patternNames(d.id), s.kind, scope);
+      } else if (s.type === "ClassDeclaration" && s.id) {
+        this.predeclare([s.id.name], "class", scope);
+      }
+    }
   }
   patternNames(p: Node): string[] {
     if (!p) return [];
@@ -247,6 +261,7 @@ class JsInterp {
     if (meta.isClass) { frame.thisRef.v = meta.parent ? undefined : Object.create(newTarget.prototype); if (!meta.parent) this.initFields(meta, frame, scope); }
     // bind parameters
     if (node) {
+      for (const p of node.params) this.predeclare(this.patternNames(p), "param", scope);
       node.params.forEach((p: Node, i: number) => {
         if (p.type === "RestElement") this.bindPattern(p.argument, args.slice(i), scope, "param");
         else this.bindPattern(p, args[i], scope, "param");
@@ -312,7 +327,7 @@ class JsInterp {
   }
   block(body: Node[], scope: Scope): Completion {
     const s = this.push(scope);
-    try { this.hoistFns(body, s); return this.execList(body, s); } finally { this.pop(s); }
+    try { this.hoistFns(body, s); this.hoistLexical(body, s); return this.execList(body, s); } finally { this.pop(s); }
   }
   operandsOf(node: Node | null | undefined, scope: Scope) {
     const out: { label: string; value: string }[] = []; const seen = new Set<string>();
@@ -401,7 +416,7 @@ class JsInterp {
       }
       case "ClassDeclaration": {
         const C = this.evalClass(n, scope);
-        scope.vars.set(n.id.name, { v: C, kind: "class" });
+        this.declare(scope, n.id.name, C, "class");
         this.emit(this.line(n), "class_definition", ex(
           `A class named ${n.id.name} is created. Use new ${n.id.name}(...) to build objects from this blueprint.`,
           `The class holds a constructor and methods (stored on its prototype) that every instance shares.`,
@@ -499,7 +514,7 @@ class JsInterp {
     if (t.type === "Identifier") {
       if (n.operator === "=") {
         const b = this.lookupB(t.name, scope);
-        const old = b?.v;
+        const old = b?.uninit ? undefined : b?.v;
         const ops = this.operandsOf(n.right, scope);
         const val = this.ev(n.right, scope);
         if (!b) throw new ReferenceError(`${t.name} is not defined (assigning to an undeclared variable)`);
@@ -649,7 +664,10 @@ class JsInterp {
     };
     try {
       if (n.init) {
-        if (n.init.type === "VariableDeclaration") this.execDecl(n.init, loopScope);
+        if (n.init.type === "VariableDeclaration") {
+          if (n.init.kind !== "var") for (const d of n.init.declarations) this.predeclare(this.patternNames(d.id), n.init.kind, loopScope);
+          this.execDecl(n.init, loopScope);
+        }
         else { this.curLine = this.line(n); if (n.init.type === "AssignmentExpression") { const i = this.doAssign(n.init, loopScope); this.emitAssign(n.init, i, this.line(n)); } else this.ev(n.init, loopScope); }
       }
       nextIterScope();
@@ -683,13 +701,20 @@ class JsInterp {
   }
   execForOf(n: Node, scope: Scope): Completion {
     const isIn = n.type === "ForInStatement";
-    const src = this.ev(n.right, scope);
+    const decl = n.left.type === "VariableDeclaration" ? n.left : null;
+    const pat = decl ? decl.declarations[0].id : n.left;
+    let src: any;
+    if (decl && decl.kind !== "var") {
+      const hs = this.push(scope);
+      this.predeclare(this.patternNames(pat), decl.kind, hs);
+      try { src = this.ev(n.right, hs); } finally { this.pop(hs); }
+    } else {
+      src = this.ev(n.right, scope);
+    }
     let items: any[];
     if (isIn) { if (src === null || src === undefined) items = []; else items = []; for (const k in Object(src)) items.push(k); }
     else { if (src === null || src === undefined || typeof src[Symbol.iterator] !== "function") throw new TypeError(`${this.text(n.right)} is not iterable`); items = [...src]; }
     const total = items.length;
-    const decl = n.left.type === "VariableDeclaration" ? n.left : null;
-    const pat = decl ? decl.declarations[0].id : n.left;
     const names = this.text(pat);
     const shown = items.slice(0, 14).map(rv); if (total > 14) shown.push("…");
     this.emit(this.line(n), "loop_start", ex(
@@ -701,6 +726,7 @@ class JsInterp {
       this.rec.tick();
       const s = this.push(scope);
       try {
+        if (decl && decl.kind !== "var") this.predeclare(this.patternNames(pat), decl.kind, s);
         this.bindPattern(pat, items[k], s, decl ? decl.kind : null);
         this.curLine = this.line(n); scope.frame.line = this.curLine;
         this.emit(this.line(n), "loop_iteration", ex(
@@ -717,14 +743,17 @@ class JsInterp {
   }
   execSwitch(n: Node, scope: Scope): Completion {
     const d = this.ev(n.discriminant, scope);
-    let idx = n.cases.findIndex((c: Node) => c.test && this.ev(c.test, scope) === d);
-    if (idx < 0) idx = n.cases.findIndex((c: Node) => !c.test);
-    this.emit(this.line(n), "condition_check", ex(
-      idx < 0 ? `switch compares ${rv(d)} with every case using ===. Nothing matches, so no branch runs.` : `switch compares ${rv(d)} with each case using ===. ${n.cases[idx].test ? `case ${this.text(n.cases[idx].test)} matches` : "No case matches, so default runs"}; execution starts there and continues until a break.`,
-    ), { kind: "condition", cond: { text: this.text(n.discriminant), left: rv(d), right: idx >= 0 && n.cases[idx].test ? this.text(n.cases[idx].test) : "default", op: "===", result: idx >= 0, branch: idx >= 0 ? "then" : "none", hasElse: false } }, { value: rv(d) });
-    if (idx < 0) return;
     const s = this.push(scope);
     try {
+      const stmts = n.cases.flatMap((c: Node) => c.consequent);
+      this.hoistFns(stmts, s);
+      this.hoistLexical(stmts, s);
+      let idx = n.cases.findIndex((c: Node) => c.test && this.ev(c.test, s) === d);
+      if (idx < 0) idx = n.cases.findIndex((c: Node) => !c.test);
+      this.emit(this.line(n), "condition_check", ex(
+        idx < 0 ? `switch compares ${rv(d)} with every case using ===. Nothing matches, so no branch runs.` : `switch compares ${rv(d)} with each case using ===. ${n.cases[idx].test ? `case ${this.text(n.cases[idx].test)} matches` : "No case matches, so default runs"}; execution starts there and continues until a break.`,
+      ), { kind: "condition", cond: { text: this.text(n.discriminant), left: rv(d), right: idx >= 0 && n.cases[idx].test ? this.text(n.cases[idx].test) : "default", op: "===", result: idx >= 0, branch: idx >= 0 ? "then" : "none", hasElse: false } }, { value: rv(d) });
+      if (idx < 0) return;
       for (let i = idx; i < n.cases.length; i++) {
         const c = this.execList(n.cases[i].consequent, s);
         if (c === BRK) return;
@@ -748,7 +777,15 @@ class JsInterp {
           `Abrupt completion of type throw is caught by the handler; the exception value is bound in a new catch environment.`,
         ), { kind: "error" }, { value: `${err?.name ?? "Error"}: ${err?.message ?? String(err)}` });
         const s = this.push(scope);
-        try { if (n.handler.param) this.bindPattern(n.handler.param, val, s, "let"); comp = this.execList(n.handler.body.body, s); }
+        try {
+          if (n.handler.param) {
+            this.predeclare(this.patternNames(n.handler.param), "let", s);
+            this.bindPattern(n.handler.param, val, s, "let");
+          }
+          this.hoistFns(n.handler.body.body, s);
+          this.hoistLexical(n.handler.body.body, s);
+          comp = this.execList(n.handler.body.body, s);
+        }
         catch (e2) { if (e2 instanceof LimitError) throw e2; pending = e2; hasPending = true; }
         finally { this.pop(s); }
       } else { pending = e; hasPending = true; }
@@ -774,28 +811,29 @@ class JsInterp {
     const parent = n.superClass ? this.ev(n.superClass, scope) : undefined;
     if (n.superClass && typeof parent !== "function" && parent !== null) throw new TypeError("Class extends value is not a constructor");
     const cs = this.push(scope);
-    const ctorNode = n.body.body.find((m: Node) => m.kind === "constructor");
-    const meta: FnMeta = { node: ctorNode ? ctorNode.value : null, scope: cs, name: n.id?.name ?? "anonymous", arrow: false, isClass: true, parent, fields: n.body.body.filter((m: Node) => m.type === "PropertyDefinition" && !m.static) };
-    const C = this.makeFn(meta);
-    (C as any).__isClass = true;
-    meta.home = C.prototype;
-    if (n.id) cs.vars.set(n.id.name, { v: C, kind: "class" });
-    if (parent) { Object.setPrototypeOf(C.prototype, parent.prototype); Object.setPrototypeOf(C, parent); }
-    for (const m of n.body.body) {
-      if (m.type === "MethodDefinition" && m.kind !== "constructor") {
-        const key = m.computed ? this.ev(m.key, cs) : m.key.name ?? m.key.value;
-        const target = m.static ? C : C.prototype;
-        const fn = this.makeFn({ node: m.value, scope: cs, name: String(key), arrow: false, isClass: false, fields: [], home: target });
-        if (m.kind === "get") Object.defineProperty(target, key, { get: fn, configurable: true });
-        else if (m.kind === "set") Object.defineProperty(target, key, { set: fn, configurable: true });
-        else Object.defineProperty(target, key, { value: fn, writable: true, configurable: true });
-      } else if (m.type === "PropertyDefinition" && m.static) {
-        const sf = new JFrame("static", false); sf.thisRef = { v: C }; const ss = new Scope(cs, sf); sf.scopes.push(ss);
-        C[m.computed ? this.ev(m.key, cs) : m.key.name] = m.value ? this.ev(m.value, ss) : undefined;
+    try {
+      const ctorNode = n.body.body.find((m: Node) => m.kind === "constructor");
+      const meta: FnMeta = { node: ctorNode ? ctorNode.value : null, scope: cs, name: n.id?.name ?? "anonymous", arrow: false, isClass: true, parent, fields: n.body.body.filter((m: Node) => m.type === "PropertyDefinition" && !m.static) };
+      const C = this.makeFn(meta);
+      (C as any).__isClass = true;
+      meta.home = C.prototype;
+      if (n.id) cs.vars.set(n.id.name, { v: C, kind: "class" });
+      if (parent) { Object.setPrototypeOf(C.prototype, parent.prototype); Object.setPrototypeOf(C, parent); }
+      for (const m of n.body.body) {
+        if (m.type === "MethodDefinition" && m.kind !== "constructor") {
+          const key = m.computed ? this.ev(m.key, cs) : m.key.name ?? m.key.value;
+          const target = m.static ? C : C.prototype;
+          const fn = this.makeFn({ node: m.value, scope: cs, name: String(key), arrow: false, isClass: false, fields: [], home: target });
+          if (m.kind === "get") Object.defineProperty(target, key, { get: fn, configurable: true });
+          else if (m.kind === "set") Object.defineProperty(target, key, { set: fn, configurable: true });
+          else Object.defineProperty(target, key, { value: fn, writable: true, configurable: true });
+        } else if (m.type === "PropertyDefinition" && m.static) {
+          const sf = new JFrame("static", false); sf.thisRef = { v: C }; const ss = new Scope(cs, sf); sf.scopes.push(ss);
+          C[m.computed ? this.ev(m.key, cs) : m.key.name] = m.value ? this.ev(m.value, ss) : undefined;
+        }
       }
-    }
-    this.pop(cs);
-    return C;
+      return C;
+    } finally { this.pop(cs); }
   }
   ev(n: Node, scope: Scope): any {
     this.rec.tick();
