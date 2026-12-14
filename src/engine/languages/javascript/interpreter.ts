@@ -641,18 +641,21 @@ class JsInterp {
   }
   execFor(n: Node, scope: Scope): Completion {
     let loopScope = this.push(scope);
+    const nextIterScope = () => {
+      if (!loopScope.vars.size) return;
+      const iterScope = this.push(scope);
+      for (const [k, b] of loopScope.vars) iterScope.vars.set(k, { ...b });
+      this.pop(loopScope); loopScope = iterScope;
+    };
     try {
       if (n.init) {
         if (n.init.type === "VariableDeclaration") this.execDecl(n.init, loopScope);
         else { this.curLine = this.line(n); if (n.init.type === "AssignmentExpression") { const i = this.doAssign(n.init, loopScope); this.emitAssign(n.init, i, this.line(n)); } else this.ev(n.init, loopScope); }
       }
+      nextIterScope();
       let iter = 0;
       for (;;) {
         this.rec.tick(); this.curLine = this.line(n); scope.frame.line = this.curLine;
-        // fresh per-iteration copy of let bindings (closure semantics)
-        const iterScope = this.push(scope);
-        for (const [k, b] of loopScope.vars) iterScope.vars.set(k, { ...b });
-        this.pop(loopScope); loopScope = iterScope;
         let res = true;
         if (n.test) {
           const c = this.condOf(n.test, loopScope); res = c.res; iter++;
@@ -667,6 +670,8 @@ class JsInterp {
         const r = this.loopBody(n.body, loopScope);
         if (r === BRK) return;
         if (r && r.k === "r") return r;
+        // CreatePerIterationEnvironment before update so body closures retain this iteration's binding
+        nextIterScope();
         if (n.update) {
           this.curLine = this.line(n); scope.frame.line = this.curLine;
           if (n.update.type === "UpdateExpression") { const u = this.doUpdate(n.update, loopScope); this.emitUpdate(n.update, u, this.line(n)); }
