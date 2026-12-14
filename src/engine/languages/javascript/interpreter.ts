@@ -11,6 +11,11 @@ const BRK: Completion = { k: "b" };
 const CNT: Completion = { k: "c" };
 const SHORT = Symbol("short-circuit");
 
+class JsThrow {
+  state?: CapturedState;
+  constructor(public value: unknown) {}
+}
+
 interface Binding { v: any; kind: "var" | "let" | "const" | "func" | "param" | "class" }
 class Scope {
   vars = new Map<string, Binding>();
@@ -273,8 +278,10 @@ class JsInterp {
       } else if (meta.parent) this.superCall(frame, args, scope);
       if (meta.isClass) ret = ret !== null && (typeof ret === "object" || typeof ret === "function") ? ret : frame.thisRef.v;
     } catch (e) {
-      if (!(e instanceof LimitError)) (e as any).__state ??= this.capture();
-      this.stack.pop(); throw e;
+      if (e instanceof LimitError) { this.stack.pop(); throw e; }
+      const jt = e instanceof JsThrow ? e : new JsThrow(e);
+      jt.state ??= this.capture();
+      this.stack.pop(); throw jt;
     }
     this.stack.pop();
     this.curLine = callLine;
@@ -378,7 +385,7 @@ class JsInterp {
       case "ContinueStatement":
         this.emit(this.line(n), "statement", ex("continue skips the rest of this pass and moves on to the next iteration."), { kind: "none" });
         return CNT;
-      case "ThrowStatement": { const v = this.ev(n.argument, scope); throw v; }
+      case "ThrowStatement": { const v = this.ev(n.argument, scope); throw new JsThrow(v); }
       case "TryStatement": return this.execTry(n, scope);
       case "SwitchStatement": return this.execSwitch(n, scope);
     }
@@ -658,14 +665,15 @@ class JsInterp {
       if (e instanceof LimitError) throw e;
       this.stack.length = depth;
       if (n.handler) {
-        const err = e as any;
+        const val = e instanceof JsThrow ? e.value : e;
+        const err = val as any;
         this.emit(this.line(n.handler), "error", ex(
           `An error happened: ${err?.name ?? "Error"}: ${err?.message ?? String(err)}. Because there is a catch block, JavaScript jumps here instead of stopping the program.`,
           `A value was thrown. Control skipped the rest of the try block and entered catch${n.handler.param ? ` with the thrown value available as ${this.text(n.handler.param)}` : ""}.`,
           `Abrupt completion of type throw is caught by the handler; the exception value is bound in a new catch environment.`,
         ), { kind: "error" }, { value: `${err?.name ?? "Error"}: ${err?.message ?? String(err)}` });
         const s = this.push(scope);
-        try { if (n.handler.param) this.bindPattern(n.handler.param, e, s, "let"); comp = this.execList(n.handler.body.body, s); }
+        try { if (n.handler.param) this.bindPattern(n.handler.param, val, s, "let"); comp = this.execList(n.handler.body.body, s); }
         catch (e2) { if (e2 instanceof LimitError) throw e2; pending = e2; hasPending = true; }
         finally { this.pop(s); }
       } else { pending = e; hasPending = true; }
@@ -852,11 +860,13 @@ export function runJavaScript(code: string, opts: RunOptions = {}): RunResult {
     try {
       if (e instanceof LimitError) { truncated = e.message; if (e.kind !== "steps") error = { type: "LimitExceeded", message: e.message, line: it.curLine, hint: FRIENDLY_HINTS.LimitExceeded }; }
       else {
-        const type = e?.name && typeof e.name === "string" ? e.name : "Error";
-        const message = e instanceof Error ? e.message : `Uncaught ${inspect(e)}`;
+        const val = e instanceof JsThrow ? e.value : e;
+        const st = e instanceof JsThrow ? e.state : undefined;
+        const type = (val as any)?.name && typeof (val as any).name === "string" ? (val as any).name : "Error";
+        const message = val instanceof Error ? val.message : `Uncaught ${inspect(val)}`;
         const hint = FRIENDLY_HINTS[type] ?? (type === "TypeError" ? "An operation was applied to a value of the wrong type (for example calling something that is not a function, or reading a property of undefined/null)." : "An exception stopped the program. Read the message to see what went wrong.");
         error = { type, message, line: it.curLine, hint };
-        it.emit(it.curLine, "error", ex(`The program stopped with an error - ${type}: ${message}. ${hint}`, undefined, `Uncaught ${type}: the exception propagated to the top level.`), { kind: "error" }, { value: `${type}: ${message}`, state: e?.__state });
+        it.emit(it.curLine, "error", ex(`The program stopped with an error - ${type}: ${message}. ${hint}`, undefined, `Uncaught ${type}: the exception propagated to the top level.`), { kind: "error" }, { value: `${type}: ${message}`, state: st });
       }
     } catch (e2) { if (e2 instanceof LimitError) truncated = e2.message; }
   }
