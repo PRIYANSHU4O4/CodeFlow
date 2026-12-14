@@ -58,7 +58,7 @@ const short = (s: string, n = 38) => (s.length > n ? s.slice(0, n - 1) + "…" :
 const rv = (v: any) => short(inspect(v));
 const typeOf = (v: any) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
 
-interface AssignInfo { kind: "id" | "member" | "pattern"; label: string; old: any; val: any; isNew: boolean; obj?: any; key?: any; ops: { label: string; value: string }[]; op: string; declKind?: string }
+interface AssignInfo { kind: "id" | "member" | "pattern"; label: string; old: any; val: any; isNew: boolean; obj?: any; key?: any; ops: { label: string; value: string }[]; op: string; declKind?: string; shortCircuited?: boolean }
 
 class JsInterp {
   rec: Recorder;
@@ -316,17 +316,67 @@ class JsInterp {
   }
   operandsOf(node: Node | null | undefined, scope: Scope) {
     const out: { label: string; value: string }[] = []; const seen = new Set<string>();
-    const hasCall = (x: any): boolean => !!x && typeof x === "object" && (x.type === "CallExpression" || x.type === "NewExpression" || Object.keys(x).some((k) => k !== "loc" && (Array.isArray(x[k]) ? x[k].some(hasCall) : typeof x[k] === "object" && hasCall(x[k]))));
+    const pushVal = (x: Node, v: any) => {
+      const label = this.text(x);
+      if (!seen.has(label) && typeof v !== "function") { seen.add(label); out.push({ label, value: rv(v) }); }
+    };
+    const isPrim = (v: any) => (typeof v !== "object" || v === null) && typeof v !== "function";
+    const peekMember = (x: Node): { ok: true; val: any } | { ok: false } => {
+      let base: any;
+      if (x.object.type === "Identifier") base = x.object.name === "undefined" ? undefined : this.lookup(x.object.name, scope);
+      else if (x.object.type === "ThisExpression") base = scope.frame.thisRef.v;
+      else if (x.object.type === "Literal") base = x.object.regex ? new RegExp(x.object.regex.pattern, x.object.regex.flags) : x.object.value;
+      else if (x.object.type === "MemberExpression") { const sub = peekMember(x.object); if (!sub.ok) return sub; base = sub.val; }
+      else return { ok: false };
+      if (base === null || base === undefined) return x.optional ? { ok: true, val: undefined } : { ok: false };
+      let propKey: PropertyKey;
+      if (!x.computed) propKey = x.property.name;
+      else {
+        const kr = peekPrim(x.property);
+        if (!kr.ok || !isPrim(kr.val)) return { ok: false };
+        propKey = typeof kr.val === "symbol" ? kr.val : String(kr.val);
+      }
+      if (typeof propKey === "string" && BLOCKED.has(propKey)) return { ok: false };
+      if (propKey === "prototype" && typeof base === "function" && !this.metas.has(base)) return { ok: false };
+      const target = typeof base === "object" || typeof base === "function" ? base : Object(base);
+      for (let cur: any = target; cur !== null && cur !== undefined; cur = Object.getPrototypeOf(cur)) {
+        const desc = Object.getOwnPropertyDescriptor(cur, propKey);
+        if (desc) return desc.get || desc.set ? { ok: false } : { ok: true, val: desc.value };
+      }
+      return { ok: true, val: undefined };
+    };
+    const peekPrim = (x: Node): { ok: true; val: any } | { ok: false } => {
+      switch (x.type) {
+        case "Literal": return { ok: true, val: x.regex ? undefined : x.value };
+        case "Identifier": return { ok: true, val: x.name === "undefined" ? undefined : this.lookup(x.name, scope) };
+        case "MemberExpression": return peekMember(x);
+        case "UnaryExpression": {
+          if (!["+", "-", "!", "~", "void", "typeof"].includes(x.operator)) return { ok: false };
+          if (x.operator === "typeof" && x.argument.type === "Identifier" && !this.lookupB(x.argument.name, scope) && !(x.argument.name in this.globals)) return { ok: true, val: "undefined" };
+          const r = peekPrim(x.argument);
+          if (!r.ok || !isPrim(r.val)) return { ok: false };
+          return { ok: true, val: x.operator === "!" ? !r.val : x.operator === "-" ? -r.val : x.operator === "+" ? +r.val : x.operator === "~" ? ~r.val : x.operator === "void" ? undefined : typeof r.val };
+        }
+        case "BinaryExpression": {
+          const l = peekPrim(x.left); if (!l.ok || !isPrim(l.val)) return { ok: false };
+          const r = peekPrim(x.right); if (!r.ok || !isPrim(r.val)) return { ok: false };
+          return { ok: true, val: this.binary(x.operator, l.val, r.val) };
+        }
+      }
+      return { ok: false };
+    };
     const walk = (x: any) => {
       if (!x || typeof x !== "object" || out.length >= 4) return;
       if (Array.isArray(x)) { x.forEach(walk); return; }
       if (x.type === "ArrowFunctionExpression" || x.type === "FunctionExpression") return;
-      if (x.type === "Identifier" || (x.type === "MemberExpression" && !hasCall(x))) {
-        const label = this.text(x);
-        if (!seen.has(label)) {
-          seen.add(label);
-          try { const v = this.ev(x, scope); if (typeof v !== "function") out.push({ label, value: rv(v) }); } catch { /* ignore */ }
-        }
+      if (x.type === "Identifier") {
+        try { pushVal(x, x.name === "undefined" ? undefined : this.lookup(x.name, scope)); } catch { /* ignore */ }
+        return;
+      }
+      if (x.type === "MemberExpression") {
+        try { const r = peekMember(x); if (r.ok) { pushVal(x, r.val); return; } } catch { /* ignore */ }
+        walk(x.object);
+        if (x.computed) walk(x.property);
         return;
       }
       if (x.type === "CallExpression") { walk(x.arguments); if (x.callee.type === "MemberExpression") walk(x.callee.object); return; }
@@ -442,34 +492,44 @@ class JsInterp {
   }
 
   doAssign(n: Node, scope: Scope): AssignInfo {
-    const ops = this.operandsOf(n.right, scope);
     const t = n.left; const op = n.operator === "=" ? "=" : n.operator.slice(0, -1);
-    const compute = (old: any, rhs: any) => {
-      switch (n.operator) {
-        case "&&=": return old && rhs; case "||=": return old || rhs; case "??=": return old ?? rhs;
-        default: return n.operator === "=" ? rhs : this.binary(op, old, rhs);
-      }
-    };
+    const isLogical = n.operator === "&&=" || n.operator === "||=" || n.operator === "??=";
     const shortcut = (old: any) => (n.operator === "&&=" ? !old : n.operator === "||=" ? !!old : n.operator === "??=" ? old !== null && old !== undefined : false);
+    const compute = (old: any, rhs: any) => (n.operator === "=" || isLogical ? rhs : this.binary(op, old, rhs));
     if (t.type === "Identifier") {
-      const b = this.lookupB(t.name, scope);
-      const old = b?.v;
-      const rhs0 = shortcut(old) ? old : undefined;
-      const rhs = shortcut(old) ? rhs0 : this.ev(n.right, scope);
+      if (n.operator === "=") {
+        const b = this.lookupB(t.name, scope);
+        const old = b?.v;
+        const ops = this.operandsOf(n.right, scope);
+        const val = this.ev(n.right, scope);
+        if (!b) throw new ReferenceError(`${t.name} is not defined (assigning to an undeclared variable)`);
+        this.assignName(t.name, val, scope);
+        return { kind: "id", label: t.name, old, val, isNew: false, ops, op: n.operator };
+      }
+      const old = this.lookup(t.name, scope);
+      if (isLogical && shortcut(old)) {
+        return { kind: "id", label: t.name, old, val: old, isNew: false, ops: [{ label: t.name, value: rv(old) }], op: n.operator, shortCircuited: true };
+      }
+      const ops = this.operandsOf(n.right, scope);
+      const rhs = this.ev(n.right, scope);
       const val = compute(old, rhs);
-      if (n.operator === "=" && !b) throw new ReferenceError(`${t.name} is not defined (assigning to an undeclared variable)`);
       this.assignName(t.name, val, scope);
-      if (n.operator !== "=") { const o = { label: t.name, value: rv(old) }; if (!ops.find((x) => x.label === o.label)) ops.unshift(o); }
+      const o = { label: t.name, value: rv(old) }; if (!ops.find((x) => x.label === o.label)) ops.unshift(o);
       return { kind: "id", label: t.name, old, val, isNew: false, ops, op: n.operator };
     }
     if (t.type === "MemberExpression") {
       const obj = this.ev(t.object, scope); const key = t.computed ? this.ev(t.property, scope) : t.property.name;
       const old = this.getProp(obj, key);
+      if (isLogical && shortcut(old)) {
+        return { kind: "member", label: this.text(t), old, val: old, isNew: false, obj, key, ops: [], op: n.operator, shortCircuited: true };
+      }
+      const ops = this.operandsOf(n.right, scope);
       const rhs = this.ev(n.right, scope);
       const val = compute(old, rhs);
       this.setProp(obj, key, val);
       return { kind: "member", label: this.text(t), old, val, isNew: old === undefined, obj, key, ops, op: n.operator };
     }
+    const ops = this.operandsOf(n.right, scope);
     const rhs = this.ev(n.right, scope);
     this.bindPattern(t, rhs, scope, null);
     return { kind: "pattern", label: this.text(t), old: undefined, val: rhs, isNew: false, ops, op: n.operator };
@@ -477,6 +537,16 @@ class JsInterp {
   emitAssign(n: Node, info: AssignInfo, line: number) {
     const vtxt = rv(info.val), otxt = rv(info.old);
     const rhsT = n.right ? this.text(n.right) : "";
+    if (info.shortCircuited) {
+      const reason = info.op === "&&=" ? "falsy" : info.op === "||=" ? "truthy" : "already defined (not null/undefined)";
+      const focusRef = info.obj !== null && (typeof info.obj === "object" || typeof info.obj === "function") ? this.oid(info.obj) : undefined;
+      this.emit(line, "expression_evaluation", ex(
+        `${info.label} is ${otxt} (${reason}), so ${info.label} ${info.op} ${rhsT} short-circuits: ${rhsT} is skipped and ${info.label} keeps ${otxt}.`,
+        `Short-circuit logical assignment (${info.op}): because ${info.label} is ${reason} (${otxt}), ${rhsT} is not evaluated and no assignment occurs.`,
+        `LogicalAssignment (${info.op}): LHS evaluated to ${otxt}; RHS evaluation and PutValue are skipped, evaluating to ${otxt}.`,
+      ), { kind: "none", reads: [info.label], focusRef, focusIndex: info.key }, { variable: info.label, value: otxt });
+      return;
+    }
     if (info.kind === "member") {
       const isArr = Array.isArray(info.obj);
       this.emit(line, "array_update", ex(
